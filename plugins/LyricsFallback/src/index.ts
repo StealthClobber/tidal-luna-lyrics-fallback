@@ -2,7 +2,8 @@ import { ReactiveStore, Tracer, type LunaUnload } from "@luna/core";
 import { MediaItem } from "@luna/lib";
 
 import { Panel, type Placement } from "./panel";
-import { fromLrclib, fromTidal, type Lyrics } from "./sources";
+import { TapSession } from "./tap";
+import { fromLrclib, fromTidal, PROVIDER_NAMES, type Lyrics, type Provider } from "./sources";
 
 export const { trace } = Tracer("[LyricsFallback]");
 export const unloads = new Set<LunaUnload>();
@@ -12,7 +13,14 @@ export const storage = await ReactiveStore.getPluginStorage("LyricsFallback", {
 	autoOpen: true,
 	/** Try TIDAL's own lyrics before LRCLIB. Off by default: TIDAL's timings are often off, LRCLIB's usually right. */
 	tidalFirst: false,
+	/** Songs the user switched the lyrics provider on, by track id, and the provider they left it on. */
+	picks: {} as Record<string, Provider>,
+	/** How many seconds later (or earlier, below 0) the user moved a song's lyrics, by "provider:track id". */
+	nudges: {} as Record<string, number>,
 });
+
+/** Lyrics the user timed by tapping along, by "provider:track id". Apart from the settings, as it's a lot more to save. */
+const timing = await ReactiveStore.getPluginStorage("LyricsFallback-timing", { songs: {} as Record<string, Lyrics> });
 
 export { Settings } from "./Settings";
 /** Exported so the lookups can be tried from TIDAL's developer console. */
@@ -82,11 +90,7 @@ export const pickLyrics = async (sources: LyricsSource[], mediaItem: MediaItem):
 	let failure: unknown;
 	for (const source of sources) {
 		try {
-			// A source that hangs mustn't keep the next one from being tried.
-			const found = await Promise.race([
-				source(mediaItem),
-				new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`${source.name} timed out`)), SOURCE_TIMEOUT)),
-			]);
+			const found = await source(mediaItem);
 			if (!found) continue;
 			if (best === undefined || lyricsRank(found) > lyricsRank(best)) best = found;
 			if (found.synced) break;
@@ -99,21 +103,49 @@ export const pickLyrics = async (sources: LyricsSource[], mediaItem: MediaItem):
 	if (failure) throw failure;
 };
 
-/** The track's lyrics: synced ones from either source, preferring LRCLIB (or TIDAL), else plain ones. */
-const lyricsFor = (mediaItem: MediaItem) => {
-	const key = String(mediaItem.id);
+/**
+ * One provider's lyrics for a track, kept so switching back and forth is instant.
+ * A provider that hangs counts as failed, so the other one still gets its turn.
+ */
+const fetchFrom = (provider: Provider, mediaItem: MediaItem) => {
+	const key = `${provider}:${mediaItem.id}`;
+	const own = timing.songs[key];
+	if (own) return Promise.resolve(own);
 	let lyrics = cache.get(key);
 	if (lyrics === undefined) {
-		lyrics = pickLyrics(storage.tidalFirst ? [fromTidal, fromLrclib] : [fromLrclib, fromTidal], mediaItem);
+		const source = provider === "tidal" ? fromTidal : fromLrclib;
+		lyrics = Promise.race([
+			source(mediaItem),
+			new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`${PROVIDER_NAMES[provider]} timed out`)), SOURCE_TIMEOUT)),
+		]).then((found) => found && { ...found, provider });
 		cache.set(key, lyrics);
 		// Don't keep failures (a dropped connection), so opening the panel again retries.
 		lyrics.catch(() => cache.delete(key));
 	}
 	return lyrics;
 };
-/** Forget found lyrics (the source order changed), and reload the open panel. */
+const lrclib: LyricsSource = (mediaItem) => fetchFrom("lrclib", mediaItem);
+const tidal: LyricsSource = (mediaItem) => fetchFrom("tidal", mediaItem);
+
+/**
+ * The track's lyrics: from the provider the user picked for this song, if they
+ * picked one and it still has them. Otherwise synced ones from either provider,
+ * preferring LRCLIB (or TIDAL), else plain ones.
+ */
+const lyricsFor = async (mediaItem: MediaItem) => {
+	const picked = storage.picks[String(mediaItem.id)];
+	if (picked) {
+		try {
+			const lyrics = await fetchFrom(picked, mediaItem);
+			if (lyrics) return lyrics;
+		} catch (error) {
+			trace.warn.withContext(`Getting the picked lyrics from ${PROVIDER_NAMES[picked]}`)(error);
+		}
+	}
+	return pickLyrics(storage.tidalFirst ? [tidal, lrclib] : [lrclib, tidal], mediaItem);
+};
+/** Show the open panel's lyrics again (the preferred provider changed). */
 export const reloadLyrics = () => {
-	cache.clear();
 	if (panel.isOpen && current) void load(current);
 };
 // #endregion
@@ -219,25 +251,133 @@ const closePanel = (byUser = true) => {
 	returnCredits();
 	syncButton();
 };
-const panel = new Panel(unloads, place);
+const panel = new Panel(unloads, place, {
+	provider: (provider) => void switchTo(provider),
+	nudge: (steps) => nudge(steps),
+	close: () => endTap(true),
+	tapStart: () => startTap(),
+	tapTick: () => tap?.session.tick(),
+	tapLine: (line) => tap?.session.goTo(line),
+	tapUndo: () => tap?.session.undo(),
+	tapRestart: () => tap?.session.restart(),
+	tapEnd: (save) => {
+		endTap(save);
+		reloadLyrics();
+	},
+	tapRemove: () => {
+		if (!tap) return;
+		const { [tap.key]: _, ...others } = timing.songs;
+		endTap(false);
+		timing.songs = others;
+		reloadLyrics();
+	},
+});
 unloads.add(() => {
 	if (panel.isOpen) returnCredits();
 });
 
-/** Fill the panel with the current track's lyrics. */
-const load = async (mediaItem: MediaItem) => {
+/** Counts loads, so a slow one that a newer one (another track or provider) replaced is dropped. */
+let loads = 0;
+
+/** The lyrics showing, and their key ("provider:track id") for what's saved about them. */
+let shown: { key: string; trackId: string; lyrics: Lyrics } | undefined;
+/** Seconds per press of a nudge button. */
+const NUDGE_STEP = 0.25;
+/** Move the lyrics showing by some steps (later above 0, earlier below), or back to their own timing with 0. */
+const nudge = (steps: number) => {
+	if (!shown?.lyrics.synced) return;
+	const { [shown.key]: before = 0, ...others } = storage.nudges;
+	const seconds = steps === 0 ? 0 : before + steps * NUDGE_STEP;
+	storage.nudges = seconds === 0 ? others : { ...others, [shown.key]: seconds };
+	panel.setNudge(seconds);
+};
+
+/** The user tapping along to the lyrics that were showing. */
+let tap: { session: TapSession; key: string; trackId: string } | undefined;
+const startTap = () => {
+	if (tap || !shown) return;
+	const { key, trackId, lyrics } = shown;
+	tap = { key, trackId, session: new TapSession(panel, lyrics, storage.nudges[key] ?? 0) };
+};
+/** Stop tapping along (also when the song or view changes), keeping the new timing unless it's cancelled. */
+const endTap = (save: boolean) => {
+	if (!tap) return;
+	const { session, key, trackId } = tap;
+	tap = undefined;
+	session.stop();
+	const lyrics = save ? session.result() : undefined;
+	if (!lyrics) return;
+	timing.songs = { ...timing.songs, [key]: lyrics };
+	// The new times have the nudge in them already.
+	const { [key]: _, ...nudges } = storage.nudges;
+	storage.nudges = nudges;
+	storage.picks = { ...storage.picks, [trackId]: lyrics.provider! };
+};
+
+// Give the space key back if the plugin is turned off meanwhile.
+unloads.add(() => endTap(true));
+
+/** Fill the panel with what `find` returns, or `none` if that's nothing. True once lyrics are showing. */
+const fill = async (mediaItem: MediaItem, find: () => Promise<Lyrics | undefined>, none: string, provider?: Provider) => {
+	const id = ++loads;
+	endTap(true);
+	shown = undefined;
+	panel.setNudge(undefined);
+	panel.setTappable(undefined);
+	panel.setProvider(provider);
 	panel.show({ message: "Looking for lyrics..." });
 	try {
-		const lyrics = await lyricsFor(mediaItem);
-		if (mediaItem !== current) return; // The track changed while loading.
+		const lyrics = await find();
+		if (id !== loads) return false;
+		panel.setProvider(lyrics?.provider ?? provider);
 		if (lyrics?.instrumental) panel.show({ message: "This track is instrumental." });
 		else if (lyrics) panel.show({ lyrics });
-		else panel.show({ message: "No lyrics found for this track on TIDAL or LRCLIB." });
+		else panel.show({ message: none });
+		if (lyrics && !lyrics.instrumental) {
+			const key = `${lyrics.provider}:${mediaItem.id}`;
+			shown = { key, trackId: String(mediaItem.id), lyrics };
+			panel.setNudge(lyrics.synced ? (storage.nudges[key] ?? 0) : undefined);
+			panel.setTappable(lyrics);
+		}
+		return lyrics !== undefined;
 	} catch (error) {
-		if (mediaItem !== current) return;
+		if (id !== loads) return false;
 		panel.show({ message: "Couldn't load lyrics. Close and reopen to try again." });
 		trace.err.withContext("Loading lyrics")(error);
+		return false;
 	}
+};
+
+/**
+ * Mark the providers whose lyrics for the song aren't synced, or that have none
+ * (LRCLIB's "instrumental" counts: there's nothing to show). One that couldn't
+ * be asked isn't marked.
+ */
+const markProviders = (mediaItem: MediaItem) => {
+	for (const provider of Object.keys(PROVIDER_NAMES) as Provider[]) {
+		fetchFrom(provider, mediaItem)
+			.then((lyrics) => (!lyrics || lyrics.instrumental ? "missing" : lyrics.synced ? undefined : "unsynced"))
+			.catch(() => undefined)
+			.then((mark) => mediaItem === current && panel.setMark(provider, mark));
+	}
+};
+
+/** Fill the panel with the current track's lyrics. */
+const load = (mediaItem: MediaItem) => {
+	panel.clearMarks(); // The last song's.
+	markProviders(mediaItem);
+	return fill(mediaItem, () => lyricsFor(mediaItem), "No lyrics found for this track on TIDAL or LRCLIB.");
+};
+
+/** Show this song's lyrics from the provider the user clicked, and remember it for the song if it has any. */
+const switchTo = async (provider: Provider) => {
+	const mediaItem = current;
+	if (!mediaItem) return;
+	const shown = await fill(mediaItem, () => fetchFrom(provider, mediaItem), `${PROVIDER_NAMES[provider]} doesn't have lyrics for this song.`, provider);
+	// It may have been asked again after failing the first time.
+	if (mediaItem === current) markProviders(mediaItem);
+	// A new object rather than a changed one, so the saved settings notice.
+	if (shown) storage.picks = { ...storage.picks, [String(mediaItem.id)]: provider };
 };
 
 const openPanel = () => {

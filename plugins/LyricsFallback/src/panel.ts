@@ -1,7 +1,7 @@
 import type { LunaUnloads } from "@luna/core";
 import { PlayState, redux, StyleTag } from "@luna/lib";
 
-import type { Lyrics } from "./sources";
+import { PROVIDER_NAMES, type Lyrics, type Provider } from "./sources";
 
 /** What the panel shows: lyrics, or a message while loading or when none were found. */
 export type PanelContent = { lyrics: Lyrics } | { message: string };
@@ -12,6 +12,9 @@ const MANUAL_SCROLL_PAUSE = 4000;
 const LEAD = 0.15;
 /** Where the sung line is kept, as a share of the panel's height from the top (TIDAL's own value). */
 const LINE_POSITION = 0.25;
+/** Holding a nudge button: the wait before it repeats, then the time between repeats (ms). */
+const HOLD_DELAY = 400;
+const HOLD_REPEAT = 80;
 /** Lines further than this from the sung one all look the same (TIDAL's own value). */
 const MAX_DISTANCE = 3;
 
@@ -20,7 +23,7 @@ const MAX_DISTANCE = 3;
  * playing has the exact position. While paused, TIDAL's last saved position is
  * used (it saves it when pausing and seeking, not while playing).
  */
-const playPosition = () => {
+export const playPosition = () => {
 	for (const media of document.querySelectorAll<HTMLMediaElement>("video, audio")) {
 		if (!media.paused && !media.ended) return media.currentTime;
 	}
@@ -34,6 +37,8 @@ const playPosition = () => {
 	return saved;
 };
 
+export const isPlaying = () => [...document.querySelectorAll<HTMLMediaElement>("video, audio")].some((media) => !media.paused);
+
 /**
  * TIDAL's own lyrics look (its now-playing lyrics stylesheet), rebuilt under
  * our own names: TIDAL's class names change with every TIDAL update.
@@ -42,13 +47,49 @@ const CSS = `
 #lyrics-fallback-panel {
 	position: absolute;
 	z-index: 3;
+	display: flex;
+	flex-direction: column;
 	box-sizing: border-box;
 	container-type: inline-size;
 	color: #fff;
 }
 #lyrics-fallback-panel[hidden] { display: none; }
+/* The provider switch, on its own row so the lyrics never scroll under it. */
+#lyrics-fallback-panel .lf-providers {
+	display: flex;
+	flex: none;
+	flex-wrap: wrap;
+	gap: 4px;
+	padding-left: var(--market-core-metrics-spacing-100, 8px);
+}
+#lyrics-fallback-panel .lf-providers button {
+	display: flex;
+	align-items: center;
+	gap: 5px;
+	padding: 6px 12px;
+	border: none;
+	border-radius: 1000px;
+	background: transparent;
+	color: rgb(255 255 255 / 0.55);
+	font: inherit;
+	font-size: 12px;
+	font-weight: 600;
+	cursor: pointer;
+}
+#lyrics-fallback-panel .lf-providers button:hover { color: #fff; }
+#lyrics-fallback-panel .lf-providers button[aria-pressed="true"] { background: rgb(255 255 255 / 0.16); color: #fff; }
+/* Everything after the sources goes to the right. */
+#lyrics-fallback-panel .lf-right { display: flex; margin: 0 16px 0 auto; }
+#lyrics-fallback-panel .lf-nudge { display: flex; }
+/* The same width whatever it says, so the buttons don't move under the mouse. */
+#lyrics-fallback-panel .lf-nudge .lf-amount { justify-content: center; width: 64px; padding: 6px 0; }
+#lyrics-fallback-panel .lf-providers .lf-hint { padding: 6px 12px 6px 0; font-size: 12px; font-weight: 600; }
+#lyrics-fallback-panel .lf-providers[hidden],
+#lyrics-fallback-panel .lf-providers [hidden] { display: none; }
+#lyrics-fallback-panel .lf-providers svg { width: 11px; height: 11px; }
 #lyrics-fallback-panel .lf-scroll {
-	height: 100%;
+	flex: 1;
+	min-height: 0;
 	overflow-y: auto;
 	scrollbar-width: none;
 	mask-image: linear-gradient(to bottom, transparent, #000 64px, #000 calc(100% - 64px), transparent);
@@ -93,6 +134,13 @@ const CSS = `
 	}
 	#lyrics-fallback-panel .lf-synced > span.lf-current { transform: scale(1); transition-delay: 0s; }
 }
+
+/* Tapping along: the line to tap next is bright, the ones done are half so. */
+#lyrics-fallback-panel .lf-tap { cursor: pointer; }
+#lyrics-fallback-panel .lf-tap > span { opacity: 0.3; transition: opacity 0.15s; }
+#lyrics-fallback-panel .lf-tap > span.lf-done { opacity: 0.6; }
+#lyrics-fallback-panel .lf-tap > span.lf-next { opacity: 1; }
+#lyrics-fallback-panel .lf-tap + .lf-footer { display: none; }
 
 /* The three dots before the first line, pulsing while they're the "current line". */
 #lyrics-fallback-panel .lf-dot {
@@ -150,10 +198,59 @@ body.lf-open [data-test="toggle-credits"] {
  */
 export type Placement = { container: Element; top: number; left: number; width: number; height: number };
 
+/** What's wrong with a provider's lyrics for the song: there are none, or they're plain text without timings. */
+export type Mark = "missing" | "unsynced";
+
+/** A crossed-out circle, and lines of text. */
+const MARK_ICONS: Record<Mark, string> = {
+	missing: `<circle cx="6" cy="6" r="5"/><path d="M2.5 9.5l7-7"/>`,
+	unsynced: `<path d="M1 2.5h10M1 6h10M1 9.5h6"/>`,
+};
+const icon = (mark: Mark) =>
+	`<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">${MARK_ICONS[mark]}</svg>`;
+
+/** What the user does in the panel. */
+export type PanelEvents = {
+	provider: (provider: Provider) => void;
+	/** Move the lyrics by some steps, or back to their own timing with 0. */
+	nudge: (steps: number) => void;
+	/** The panel closes, for whatever reason. */
+	close: () => void;
+	tapStart: () => void;
+	/** Every frame while tapping along. */
+	tapTick: () => void;
+	tapLine: (line: number) => void;
+	tapUndo: () => void;
+	tapRestart: () => void;
+	tapEnd: (save: boolean) => void;
+	/** Throw away the timing the user made before. */
+	tapRemove: () => void;
+};
+
+/** A button that leaves the focus where it was, or pressing space to pause would click it again. */
+const makeButton = (text: string, title: string, onClick?: () => void) => {
+	const button = document.createElement("button");
+	button.textContent = text;
+	button.title = title;
+	button.addEventListener("mousedown", (event) => event.preventDefault());
+	if (onClick) button.addEventListener("click", onClick);
+	return button;
+};
+
 export class Panel {
 	private readonly element = document.createElement("div");
 	private readonly scroller = document.createElement("div");
 	private readonly content = document.createElement("div");
+	private readonly providers = new Map<Provider, HTMLButtonElement>();
+	private readonly topRow = document.createElement("div");
+	private readonly tapRow = document.createElement("div");
+	private readonly tapStart: HTMLButtonElement;
+	private readonly tapRemove: HTMLButtonElement;
+	private tapping = false;
+	private readonly nudgeBox = document.createElement("div");
+	private readonly nudgeAmount = document.createElement("button");
+	/** How many seconds later than their own times the lines come. */
+	private nudge = 0;
 
 	/** The lines (with the intro dots first, for synced lyrics), and when each starts. */
 	private lineElements: HTMLElement[] = [];
@@ -169,6 +266,7 @@ export class Panel {
 	constructor(
 		unloads: LunaUnloads,
 		private readonly place: () => Placement | undefined,
+		private readonly on: PanelEvents,
 	) {
 		new StyleTag("LyricsFallback", unloads, CSS);
 		this.element.id = "lyrics-fallback-panel";
@@ -177,7 +275,38 @@ export class Panel {
 		this.scroller.className = "lf-scroll";
 		this.content.className = "lf-content";
 		this.scroller.append(this.content);
-		this.element.append(this.scroller);
+
+		this.topRow.className = "lf-providers";
+		for (const provider of Object.keys(PROVIDER_NAMES) as Provider[]) {
+			const button = makeButton("", "", () => on.provider(provider));
+			button.setAttribute("aria-pressed", "false");
+			this.providers.set(provider, button);
+			this.topRow.append(button);
+		}
+		this.tapStart = makeButton("Tap along", "Time this song's lyrics yourself, by pressing space as each line starts", on.tapStart);
+		const right = document.createElement("div");
+		right.className = "lf-right";
+		right.append(this.tapStart, this.nudgeBox);
+		this.topRow.append(right);
+		this.buildNudge(on.nudge);
+
+		this.tapRow.className = "lf-providers lf-tap-row";
+		this.tapRow.hidden = true;
+		const hint = document.createElement("span");
+		hint.className = "lf-hint";
+		hint.textContent = "Press space when the bright line starts";
+		this.tapRemove = makeButton("Remove my timing", "Go back to the timing these lyrics came with", on.tapRemove);
+		this.tapRow.append(
+			hint,
+			makeButton("Undo", "Take back the last tap and go back a bit (backspace)", on.tapUndo),
+			makeButton("From the top", "Start the song and the lyrics from the beginning", on.tapRestart),
+			this.tapRemove,
+			makeButton("Cancel", "Stop without keeping these taps", () => on.tapEnd(false)),
+			makeButton("Save", "Use this timing for the song from now on. Lines you didn't tap keep theirs", () => on.tapEnd(true)),
+		);
+		this.element.append(this.topRow, this.tapRow, this.scroller);
+		this.setTappable(undefined);
+		this.clearMarks();
 
 		const pause = () => {
 			this.manualScrollUntil = performance.now() + MANUAL_SCROLL_PAUSE;
@@ -187,11 +316,17 @@ export class Panel {
 		this.scroller.addEventListener("touchmove", pause, { passive: true });
 		this.scroller.addEventListener("scroll", () => performance.now() > this.ourScrollUntil && pause(), { passive: true });
 		this.content.addEventListener("click", (event) => {
-			const time = (event.target as HTMLElement).closest<HTMLElement>("[data-time]")?.dataset.time;
-			if (time === undefined) return;
+			if (this.tapping) {
+				const index = this.lineElements.indexOf((event.target as HTMLElement).closest("span")!);
+				if (index !== -1) on.tapLine(index);
+				return;
+			}
+			const line = (event.target as HTMLElement).closest<HTMLElement>("[data-time]");
+			if (!line) return;
+			const intro = line === this.lineElements[0];
 			this.manualScrollUntil = 0;
 			this.current = -2; // Scroll to the clicked line even if it's the current one.
-			PlayState.seek(Number(time));
+			PlayState.seek(intro ? 0 : Math.max(0, Number(line.dataset.time) + this.nudge));
 		});
 
 		document.body.append(this.element);
@@ -217,9 +352,103 @@ export class Panel {
 	}
 
 	public close() {
+		this.on.close();
 		this.element.hidden = true;
 		document.body.classList.remove("lf-open");
 		cancelAnimationFrame(this.frame);
+	}
+
+	/** The - and + that move the lyrics, with the amount between them (click it to go back to 0). */
+	private buildNudge(onNudge: (steps: number) => void) {
+		this.nudgeBox.className = "lf-nudge";
+		const stepButton = (text: string, title: string, step: number) => {
+			const button = makeButton(text, title);
+			let timer = 0;
+			const stop = () => clearTimeout(timer);
+			const press = (wait: number) => {
+				if (this.nudgeBox.hidden) return; // The song changed while holding it.
+				onNudge(step);
+				timer = window.setTimeout(press, wait, HOLD_REPEAT);
+			};
+			button.addEventListener("pointerdown", (event) => {
+				if (event.button !== 0) return;
+				button.setPointerCapture(event.pointerId);
+				stop();
+				press(HOLD_DELAY);
+			});
+			// Also fires when the button is let go of, or disappears.
+			button.addEventListener("lostpointercapture", stop);
+			// From the keyboard: the mouse was handled above.
+			button.addEventListener("click", (event) => event.detail === 0 && onNudge(step));
+			return button;
+		};
+		this.nudgeAmount.className = "lf-amount";
+		this.nudgeAmount.addEventListener("click", () => onNudge(0));
+		this.nudgeBox.append(
+			stepButton("\u2212", "Lyrics come too late: move them earlier (hold to keep going)", -1),
+			this.nudgeAmount,
+			stepButton("+", "Lyrics come too early: move them later (hold to keep going)", 1),
+		);
+		this.nudgeAmount.addEventListener("mousedown", (event) => event.preventDefault());
+		this.setNudge(undefined);
+	}
+
+	/** Move the lines this many seconds later, or hide the buttons (undefined: nothing synced is showing). */
+	public setNudge(seconds: number | undefined) {
+		this.nudgeBox.hidden = seconds === undefined;
+		this.nudge = seconds ?? 0;
+		this.nudgeAmount.textContent = this.nudge === 0 ? "Timing" : `${this.nudge > 0 ? "+" : "\u2212"}${Math.abs(this.nudge)}s`;
+		this.nudgeAmount.title =
+			this.nudge === 0 ? "Move this song's lyrics earlier or later" : `Moved ${Math.abs(this.nudge)}s ${this.nudge > 0 ? "later" : "earlier"}. Click to undo`;
+		// Follow along again, to see where it lands.
+		this.manualScrollUntil = 0;
+	}
+
+	/** Offer to tap along to the lyrics showing (undefined: there are none). */
+	public setTappable(lyrics: Lyrics | undefined) {
+		this.tapStart.hidden = lyrics === undefined;
+		this.tapRemove.hidden = !lyrics?.own;
+	}
+
+	/** Swap the lyrics for the same ones to tap along to. */
+	public showTap(lyrics: Lyrics) {
+		this.show({ lyrics: { ...lyrics, synced: false } });
+		this.text!.classList.add("lf-tap");
+		this.tapping = true;
+		this.topRow.hidden = true;
+		this.tapRow.hidden = false;
+	}
+	/** Which line is to be tapped next, and which have been. */
+	public setTap(next: number, done: boolean[]) {
+		this.lineElements.forEach((line, i) => {
+			line.classList.toggle("lf-next", i === next);
+			line.classList.toggle("lf-done", done[i]);
+		});
+		const line = this.lineElements[Math.min(next, this.lineElements.length - 1)];
+		if (line) this.scroller.scrollTo({ top: Math.max(0, line.offsetTop - this.scroller.clientHeight * LINE_POSITION), behavior: "smooth" });
+	}
+	public hideTap() {
+		this.tapping = false;
+		this.topRow.hidden = false;
+		this.tapRow.hidden = true;
+	}
+
+	/** Light up the provider whose lyrics are showing (none while looking). */
+	public setProvider(shown: Provider | undefined) {
+		for (const [provider, button] of this.providers) button.setAttribute("aria-pressed", String(provider === shown));
+	}
+
+	/** Put an icon on a provider with no lyrics, or no synced ones, for the song. */
+	public setMark(provider: Provider, mark: Mark | undefined) {
+		const button = this.providers.get(provider)!;
+		const name = PROVIDER_NAMES[provider];
+		button.innerHTML = name + (mark ? icon(mark) : "");
+		if (mark === "missing") button.title = `${name} has no lyrics for this song`;
+		else if (mark === "unsynced") button.title = `${name}'s lyrics for this song aren't synced`;
+		else button.title = `Show this song's lyrics from ${name}`;
+	}
+	public clearMarks() {
+		for (const provider of this.providers.keys()) this.setMark(provider, undefined);
 	}
 
 	public show(content: PanelContent) {
@@ -267,13 +496,14 @@ export class Panel {
 			span.textContent = line.text;
 			if (line.time !== undefined) span.dataset.time = String(line.time);
 			this.lineElements.push(span);
-			this.times.push(line.time ?? i);
+			// A line without a time in synced lyrics never gets its turn.
+			this.times.push(line.time ?? Infinity);
 		});
 		text.append(...this.lineElements);
 
 		const footer = document.createElement("div");
 		footer.className = "lf-footer";
-		footer.textContent = `Lyrics from ${lyrics.source}${lyrics.synced ? "" : " (not synced)"}`;
+		footer.textContent = `Lyrics from ${lyrics.source}${lyrics.own ? ", your timing" : lyrics.synced ? "" : " (not synced)"}`;
 		this.content.append(text, footer);
 		if (this.isOpen) this.tick();
 	}
@@ -293,19 +523,19 @@ export class Panel {
 			style.height = `${placement.height}px`;
 		}
 
-		if (this.synced) this.follow();
+		if (this.tapping) this.on.tapTick();
+		else if (this.synced) this.follow();
 		this.frame = requestAnimationFrame(this.tick);
 	};
 
 	private follow() {
 		const following = performance.now() >= this.manualScrollUntil;
-		const time = playPosition() + LEAD;
-		const playing = [...document.querySelectorAll<HTMLMediaElement>("video, audio")].some((media) => !media.paused);
-		this.text?.classList.toggle("lf-paused", !playing);
+		const time = playPosition() + LEAD - this.nudge;
+		this.text?.classList.toggle("lf-paused", !isPlaying());
 
 		// The last line that has started (the intro dots before the first one).
 		let index = 0;
-		for (let i = 0; i < this.times.length && this.times[i] <= time; i++) index = i;
+		this.times.forEach((start, i) => start <= time && (index = i));
 
 		const changed = index !== this.current;
 		if (changed) {

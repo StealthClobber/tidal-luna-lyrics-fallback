@@ -3,12 +3,20 @@ import { redux, TidalApi, type MediaItem } from "@luna/lib";
 /** One line of lyrics. `time` is in seconds and only set for synced lyrics. */
 export type Line = { time?: number; text: string };
 
+/** The places lyrics can come from. */
+export type Provider = "lrclib" | "tidal";
+export const PROVIDER_NAMES: Record<Provider, string> = { lrclib: "LRCLIB", tidal: "TIDAL" };
+
 export type Lyrics = {
 	lines: Line[];
-	/** Every line has a time, so the panel can follow the song. */
+	/** The lines have times, so the panel can follow the song. (A few may not, if the user timed it and left some out.) */
 	synced: boolean;
+	/** The user timed these by tapping along. */
+	own?: boolean;
 	/** Where the lyrics came from, shown in the panel. */
 	source: string;
+	/** The provider they were asked from, for the switch at the top of the panel. */
+	provider?: Provider;
 	rightToLeft?: boolean;
 	/** LRCLIB marks some tracks as instrumental (no lyrics at all). */
 	instrumental?: boolean;
@@ -59,9 +67,11 @@ type V2Track = {
 /**
  * TIDAL's own lyrics, the way its current client loads them (the OpenAPI
  * "lyrics" relationship on the track), then TIDAL's older lyrics endpoint.
- * TIDAL may have lyrics its UI doesn't show, so these are tried first.
+ * An error if either lookup failed and no lyrics turned up: then it's not
+ * known whether TIDAL has any.
  */
 export const fromTidal = async (mediaItem: MediaItem): Promise<Lyrics | undefined> => {
+	let failure: unknown;
 	try {
 		const { countryCode } = redux.store.getState().session;
 		const track = await TidalApi.fetch<V2Track>(`https://openapi.tidal.com/v2/tracks/${mediaItem.id}?countryCode=${countryCode}&include=lyrics`);
@@ -71,15 +81,17 @@ export const fromTidal = async (mediaItem: MediaItem): Promise<Lyrics | undefine
 			const lyrics = toLyrics(`TIDAL${provider?.name ? ` (${titleCase(provider.name)})` : ""}`, lrcText, text, direction === "RIGHT_TO_LEFT");
 			if (lyrics) return lyrics;
 		}
-	} catch {
-		// Fall through to the older endpoint.
+	} catch (error) {
+		failure = error; // Fall through to the older endpoint.
 	}
 	try {
 		const old = await mediaItem.lyrics();
-		if (old) return toLyrics(`TIDAL${old.lyricsProvider ? ` (${old.lyricsProvider})` : ""}`, old.subtitles, old.lyrics, old.isRightToLeft);
-	} catch {
-		// No TIDAL lyrics.
+		const lyrics = old && toLyrics(`TIDAL${old.lyricsProvider ? ` (${titleCase(old.lyricsProvider)})` : ""}`, old.subtitles, old.lyrics, old.isRightToLeft);
+		if (lyrics) return lyrics;
+	} catch (error) {
+		failure ??= error;
 	}
+	if (failure) throw failure;
 };
 
 type LrclibTrack = {
